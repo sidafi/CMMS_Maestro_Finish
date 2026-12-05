@@ -1,0 +1,1146 @@
+# ============================================================
+# MANDOR AI V3.2
+# Explainable AI + Stabilizer + MQTT + Google Coral Edge TPU
+# ============================================================
+
+import json
+import time
+import pickle
+import numpy as np
+import paho.mqtt.client as mqtt
+from tflite_runtime.interpreter import Interpreter, load_delegate
+
+
+# ============================================================
+# KONFIGURASI MODEL
+# ============================================================
+
+MODEL_PATH = "model_mandor_quant_edgetpu.tflite"
+SCALER_PATH = "scaler_coral.pkl"
+
+# ============================================================
+# KONFIGURASI MQTT
+# ============================================================
+
+MQTT_BROKER = "broker.emqx.io"
+MQTT_PORT = 1883
+
+TOPIC_SENSOR = "mesin/monitoring/data"
+TOPIC_CONTROL = "mesin/kontrol/perintah"
+
+# ============================================================
+# KONFIGURASI STABILIZER
+# ============================================================
+
+STABLE_COUNT_NORMAL_WARNING = 3
+
+# KRITIS langsung diterapkan
+KRITIS_IMMEDIATE = True
+
+# Jeda minimal perubahan motor
+MIN_CHANGE_INTERVAL = 2.0
+
+# ============================================================
+# KONFIGURASI PWM MOTOR
+# ============================================================
+
+PWM_NORMAL = 255
+PWM_WARNING = 130
+PWM_KRITIS = 0
+
+
+# ============================================================
+# KONFIGURASI EXPLAINABILITY
+# ============================================================
+
+EXPLANATION_INTERVAL = 10.0
+
+EXPLANATION_STEPS = {
+    "arus": [
+        -0.20,
+        -0.10,
+        -0.05,
+         0.05,
+         0.10,
+         0.20
+    ],
+
+    "suhu": [
+        -3.0,
+        -2.0,
+        -1.0,
+         1.0,
+         2.0,
+         3.0
+    ],
+
+    "rpm": [
+        -60.0,
+        -30.0,
+        -10.0,
+         10.0,
+         30.0,
+         60.0
+    ],
+
+    "getaran": [
+        -1.5,
+        -1.0,
+        -0.5,
+         0.5,
+         1.0,
+         1.5
+    ]
+}
+
+
+# ============================================================
+# NAMA KELAS
+# ============================================================
+
+CLASS_NAMES = {
+    0: "NORMAL",
+    1: "WARNING",
+    2: "KRITIS"
+}
+
+
+# ============================================================
+# VARIABEL GLOBAL
+# ============================================================
+
+latest_data = None
+
+stable_status = "NORMAL"
+stable_pwm = PWM_NORMAL
+
+candidate_status = None
+candidate_count = 0
+
+last_motor_change = 0
+
+last_explanation_time = 0
+
+
+# ============================================================
+# LOAD SCALER
+# ============================================================
+
+print()
+print("==================================================")
+print("             MANDOR AI V3.2")
+print("==================================================")
+print("Memuat scaler...")
+
+with open(SCALER_PATH, "rb") as f:
+    scaler = pickle.load(f)
+
+print("Scaler berhasil dimuat.")
+
+
+# ============================================================
+# LOAD CORAL EDGE TPU
+# ============================================================
+
+print("Memuat Google Coral Edge TPU...")
+
+try:
+
+    delegate = load_delegate(
+        "edgetpu.dll"
+    )
+
+    interpreter = Interpreter(
+        model_path=MODEL_PATH,
+        experimental_delegates=[delegate]
+    )
+
+    interpreter.allocate_tensors()
+
+    print("Google Coral Edge TPU berhasil digunakan.")
+
+except Exception as e:
+
+    print()
+    print("!!! ERROR CORAL EDGE TPU !!!")
+    print(e)
+    print()
+    raise
+
+
+# ============================================================
+# INFO MODEL
+# ============================================================
+
+input_details = interpreter.get_input_details()
+output_details = interpreter.get_output_details()
+
+input_index = input_details[0]["index"]
+output_index = output_details[0]["index"]
+
+input_scale, input_zero_point = input_details[0]["quantization"]
+output_scale, output_zero_point = output_details[0]["quantization"]
+
+print()
+print("MODEL INFO")
+print("------------------------------------------")
+print("Input shape :", input_details[0]["shape"])
+print("Input dtype :", input_details[0]["dtype"])
+print("Output shape:", output_details[0]["shape"])
+print("Output dtype:", output_details[0]["dtype"])
+print("------------------------------------------")
+print()
+
+
+# ============================================================
+# FUNGSI PWM
+# ============================================================
+
+def status_to_pwm(status):
+
+    if status == "NORMAL":
+        return PWM_NORMAL
+
+    elif status == "WARNING":
+        return PWM_WARNING
+
+    elif status == "KRITIS":
+        return PWM_KRITIS
+
+    return PWM_KRITIS
+
+
+# ============================================================
+# INFERENSI CORAL
+# ============================================================
+
+def prediksi_model(data):
+
+    features = np.array([[
+        data["arus"],
+        data["suhu"],
+        data["rpm"],
+        data["getaran"]
+    ]], dtype=np.float32)
+
+    # Scaling menggunakan scaler yang sama dengan training
+    features_scaled = scaler.transform(features)
+
+    # Quantization int8
+    input_int8 = np.round(
+        features_scaled / input_scale
+    ) + input_zero_point
+
+    input_int8 = np.clip(
+        input_int8,
+        -128,
+        127
+    ).astype(np.int8)
+
+    interpreter.set_tensor(
+        input_index,
+        input_int8
+    )
+
+    interpreter.invoke()
+
+    output_int8 = interpreter.get_tensor(
+        output_index
+    )[0]
+
+    # Dequantization
+    output_float = (
+        output_int8.astype(np.float32)
+        - output_zero_point
+    ) * output_scale
+
+    kelas = int(np.argmax(output_float))
+
+    status = CLASS_NAMES.get(
+        kelas,
+        "UNKNOWN"
+    )
+
+    confidence = float(
+        output_float[kelas]
+    )
+
+    return status, confidence
+
+
+# ============================================================
+# FUNGSI ARAH STATUS
+# ============================================================
+
+def kategori_perubahan(baseline, hasil):
+
+    if hasil == baseline:
+        return "TIDAK BERUBAH"
+
+    if baseline == "NORMAL":
+
+        if hasil == "WARNING":
+            return "NAIK KE WARNING"
+
+        if hasil == "KRITIS":
+            return "NAIK KE KRITIS"
+
+    elif baseline == "WARNING":
+
+        if hasil == "NORMAL":
+            return "TURUN KE NORMAL"
+
+        if hasil == "KRITIS":
+            return "NAIK KE KRITIS"
+
+    elif baseline == "KRITIS":
+
+        if hasil == "WARNING":
+            return "TURUN KE WARNING"
+
+        if hasil == "NORMAL":
+            return "TURUN KE NORMAL"
+
+    return hasil
+
+
+# ============================================================
+# FORMAT NILAI SENSOR
+# ============================================================
+
+def format_sensor(nama, nilai):
+
+    if nama == "arus":
+        return f"{nilai:.2f} A"
+
+    elif nama == "suhu":
+        return f"{nilai:.2f} °C"
+
+    elif nama == "rpm":
+        return f"{nilai:.2f} RPM"
+
+    elif nama == "getaran":
+        return f"{nilai:.3f}"
+
+    return f"{nilai:.3f}"
+
+
+# ============================================================
+# ANALISIS SATU SENSOR
+# ============================================================
+
+def analisis_sensor(data, sensor, baseline):
+
+    hasil = []
+
+    perubahan_status = 0
+
+    for step in EXPLANATION_STEPS[sensor]:
+
+        data_uji = data.copy()
+
+        nilai_awal = data_uji[sensor]
+
+        data_uji[sensor] = nilai_awal + step
+
+        status_uji, _ = prediksi_model(data_uji)
+
+        hasil.append({
+            "step": step,
+            "status": status_uji
+        })
+
+        if status_uji != baseline:
+            perubahan_status += 1
+
+    total = len(hasil)
+
+    persentase = (
+        perubahan_status / total
+    ) * 100
+
+    if persentase >= 50:
+
+        level = "TINGGI"
+
+    elif persentase >= 17:
+
+        level = "SEDANG"
+
+    else:
+
+        level = "RENDAH"
+
+    return {
+        "sensor": sensor,
+        "jumlah_berubah": perubahan_status,
+        "total": total,
+        "persentase": persentase,
+        "level": level,
+        "hasil": hasil
+    }
+
+
+# ============================================================
+# ANALISIS LENGKAP EXPLAINABILITY
+# ============================================================
+
+def analisis_explainability(data):
+
+    baseline, _ = prediksi_model(data)
+
+    print()
+    print()
+    print("==================================================")
+    print("          ANALISIS FAKTOR YANG MEMPENGARUHI AI")
+    print("==================================================")
+
+    print()
+    print(f"STATUS AI : {baseline}")
+    print()
+
+    print("KONDISI SENSOR SAAT INI")
+    print("------------------------------------------")
+
+    print(
+        f"Arus       : "
+        f"{format_sensor('arus', data['arus'])}"
+    )
+
+    print(
+        f"Suhu       : "
+        f"{format_sensor('suhu', data['suhu'])}"
+    )
+
+    print(
+        f"RPM        : "
+        f"{format_sensor('rpm', data['rpm'])}"
+    )
+
+    print(
+        f"Getaran    : "
+        f"{format_sensor('getaran', data['getaran'])}"
+    )
+
+    print("------------------------------------------")
+
+    # ========================================================
+    # ANALISIS SEMUA SENSOR
+    # ========================================================
+
+    analisis = []
+
+    for sensor in EXPLANATION_STEPS:
+
+        hasil = analisis_sensor(
+            data,
+            sensor,
+            baseline
+        )
+
+        analisis.append(hasil)
+
+    # Ranking berdasarkan jumlah perubahan
+    analisis.sort(
+        key=lambda x: x["jumlah_berubah"],
+        reverse=True
+    )
+
+    print()
+    print("RANKING FAKTOR YANG MEMPENGARUHI")
+    print("------------------------------------------")
+
+    for i, item in enumerate(
+        analisis,
+        start=1
+    ):
+
+        sensor_nama = item["sensor"].upper()
+
+        print(
+            f"{i}. "
+            f"{sensor_nama:<9} "
+            f"{item['level']:<7} "
+            f"{item['jumlah_berubah']}/"
+            f"{item['total']} "
+            f"({item['persentase']:.0f}%)"
+        )
+
+    # ========================================================
+    # DETAIL PERUBAHAN
+    # ========================================================
+
+    print()
+    print("DETAIL PERUBAHAN STATUS")
+    print("==================================================")
+
+    ada_perubahan = False
+
+    for item in analisis:
+
+        sensor = item["sensor"]
+
+        perubahan = [
+            x
+            for x in item["hasil"]
+            if x["status"] != baseline
+        ]
+
+        print()
+        print(
+            f"{sensor.upper()} "
+            f"= {format_sensor(sensor, data[sensor])}"
+        )
+
+        if not perubahan:
+
+            print(
+                "  Tidak ada perubahan status "
+                "pada rentang pengujian."
+            )
+
+            continue
+
+        ada_perubahan = True
+
+        for perubahan_item in perubahan:
+
+            step = perubahan_item["step"]
+            status = perubahan_item["status"]
+
+            nilai_baru = (
+                data[sensor] + step
+            )
+
+            if step > 0:
+                arah = "+"
+
+            else:
+                arah = ""
+
+            print(
+                f"  {arah}{step:g} "
+                f"→ "
+                f"{format_sensor(sensor, nilai_baru)} "
+                f"→ {status}"
+            )
+
+    # ========================================================
+    # FAKTOR PALING SENSITIF
+    # ========================================================
+
+    faktor_utama = analisis[0]
+
+    print()
+    print("==================================================")
+    print("KESIMPULAN ANALISIS")
+    print("==================================================")
+
+    print(
+        f"Sensor paling sensitif : "
+        f"{faktor_utama['sensor'].upper()}"
+    )
+
+    print(
+        f"Level                  : "
+        f"{faktor_utama['level']}"
+    )
+
+    print(
+        f"Perubahan              : "
+        f"{faktor_utama['jumlah_berubah']}/"
+        f"{faktor_utama['total']}"
+    )
+
+    print()
+
+    if faktor_utama["jumlah_berubah"] == 0:
+
+        print(
+            "Tidak ada satu sensor yang menunjukkan "
+            "perubahan status pada rentang pengujian."
+        )
+
+        print(
+            "Keputusan AI kemungkinan lebih dipengaruhi "
+            "oleh kombinasi beberapa fitur."
+        )
+
+    else:
+
+        print(
+            f"Pada kondisi sensor saat ini, perubahan "
+            f"{faktor_utama['sensor'].upper()} "
+            f"paling sering menyebabkan perubahan "
+            f"prediksi model."
+        )
+
+    # ========================================================
+    # PENJELASAN ARAH
+    # ========================================================
+
+    print()
+    print("ARAH PENGARUH")
+    print("------------------------------------------")
+
+    for item in analisis:
+
+        sensor = item["sensor"]
+
+        naik = []
+        turun = []
+
+        nilai_awal = data[sensor]
+
+        for hasil in item["hasil"]:
+
+            step = hasil["step"]
+            status = hasil["status"]
+
+            if status == baseline:
+                continue
+
+            nilai_baru = nilai_awal + step
+
+            keterangan = (
+                f"{nilai_baru:.3f}"
+                f" → {status}"
+            )
+
+            if step > 0:
+                naik.append(keterangan)
+
+            else:
+                turun.append(keterangan)
+
+        if naik:
+
+            print(
+                f"{sensor.upper()} naik:"
+            )
+
+            for x in naik:
+                print(
+                    f"  {x}"
+                )
+
+        if turun:
+
+            print(
+                f"{sensor.upper()} turun:"
+            )
+
+            for x in turun:
+                print(
+                    f"  {x}"
+                )
+
+    # ========================================================
+    # INTERPRETASI STATUS
+    # ========================================================
+
+    print()
+    print("INTERPRETASI")
+    print("------------------------------------------")
+
+    if baseline == "NORMAL":
+
+        print(
+            "Model menilai kondisi mesin saat ini "
+            "berada pada kondisi NORMAL."
+        )
+
+        print(
+            "Motor dapat bekerja pada PWM NORMAL."
+        )
+
+    elif baseline == "WARNING":
+
+        print(
+            "Model menilai kondisi mesin saat ini "
+            "berada pada kondisi WARNING."
+        )
+
+        print(
+            "Motor dikendalikan dengan PWM WARNING "
+            "untuk mengurangi kecepatan."
+        )
+
+    elif baseline == "KRITIS":
+
+        print(
+            "Model menilai kondisi mesin saat ini "
+            "berada pada kondisi KRITIS."
+        )
+
+        print(
+            "Motor diperintahkan berhenti "
+            "sebagai tindakan pengamanan."
+        )
+
+    # ========================================================
+    # CATATAN RPM
+    # ========================================================
+
+    print()
+    print("CATATAN")
+    print("------------------------------------------")
+
+    print(
+        "RPM merupakan fitur pendukung."
+    )
+
+    print(
+        "Jangan menggunakan RPM sebagai "
+        "threshold manual."
+    )
+
+    print(
+        "Pembacaan RPM dari optocoupler "
+        "masih belum stabil."
+    )
+
+    print(
+        "Analisis di atas adalah sensitivitas "
+        "lokal model, bukan bukti hubungan sebab-akibat."
+    )
+
+    print("==================================================")
+    print()
+
+
+# ============================================================
+# KIRIM PERINTAH MOTOR
+# ============================================================
+
+def kirim_perintah_motor(status):
+
+    global stable_status
+    global stable_pwm
+    global last_motor_change
+
+    pwm = status_to_pwm(status)
+
+    # Tidak perlu kirim ulang kalau status sama
+    if status == stable_status:
+        return
+
+    sekarang = time.time()
+
+    # KRITIS boleh langsung
+    if status == "KRITIS" and KRITIS_IMMEDIATE:
+
+        client.publish(
+            TOPIC_CONTROL,
+            json.dumps({
+                "status": "KRITIS",
+                "pwm": 0
+            })
+        )
+
+        print()
+        print("!!! AI MENDETEKSI KRITIS !!!")
+        print("!!! MOTOR DIHENTIKAN !!!")
+        print("PWM : 0")
+        print()
+
+        stable_status = "KRITIS"
+        stable_pwm = 0
+
+        last_motor_change = sekarang
+
+        return
+
+    # Cooldown perubahan NORMAL/WARNING
+    if (
+        sekarang - last_motor_change
+        < MIN_CHANGE_INTERVAL
+    ):
+
+        return
+
+    client.publish(
+        TOPIC_CONTROL,
+        json.dumps({
+            "status": status,
+            "pwm": pwm
+        })
+    )
+
+    print()
+    print("PERUBAHAN KONTROL MOTOR")
+    print("------------------------------------------")
+    print(
+        f"Status : "
+        f"{stable_status} -> {status}"
+    )
+    print(
+        f"PWM    : "
+        f"{stable_pwm} -> {pwm}"
+    )
+    print("------------------------------------------")
+
+    stable_status = status
+    stable_pwm = pwm
+
+    last_motor_change = sekarang
+
+
+# ============================================================
+# STABILIZER
+# ============================================================
+
+def proses_stabilizer(prediksi):
+
+    global candidate_status
+    global candidate_count
+
+    # ========================================================
+    # KRITIS LANGSUNG
+    # ========================================================
+
+    if (
+        prediksi == "KRITIS"
+        and KRITIS_IMMEDIATE
+    ):
+
+        candidate_status = None
+        candidate_count = 0
+
+        kirim_perintah_motor(
+            "KRITIS"
+        )
+
+        return
+
+    # ========================================================
+    # STATUS NORMAL / WARNING
+    # ========================================================
+
+    if prediksi != candidate_status:
+
+        candidate_status = prediksi
+        candidate_count = 1
+
+    else:
+
+        candidate_count += 1
+
+    # Batasi angka agar tidak menjadi 15/3, 20/3, dst.
+    if candidate_count > STABLE_COUNT_NORMAL_WARNING:
+
+        candidate_count = STABLE_COUNT_NORMAL_WARNING
+
+    # ========================================================
+    # BELUM STABIL
+    # ========================================================
+
+    if candidate_count < STABLE_COUNT_NORMAL_WARNING:
+
+        print(
+            f"Stabilizer : "
+            f"{candidate_status} "
+            f"({candidate_count}/"
+            f"{STABLE_COUNT_NORMAL_WARNING})"
+        )
+
+        return
+
+    # ========================================================
+    # SUDAH STABIL
+    # ========================================================
+
+    print(
+        f"Stabilizer : "
+        f"{candidate_status} "
+        f"(STABIL)"
+    )
+
+    # Kalau sudah sama dengan status motor
+    if candidate_status == stable_status:
+
+        return
+
+    # Coba ubah motor
+    status_sebelum = stable_status
+
+    kirim_perintah_motor(
+        candidate_status
+    )
+
+    # Jika berhasil berubah, reset candidate
+    if stable_status != status_sebelum:
+
+        candidate_status = None
+        candidate_count = 0
+
+
+# ============================================================
+# MQTT CALLBACK
+# ============================================================
+
+def on_connect(client, userdata, flags, rc):
+
+    if rc == 0:
+
+        print()
+        print("MQTT CONNECTED")
+        print(
+            f"Broker : {MQTT_BROKER}"
+        )
+
+        client.subscribe(
+            TOPIC_SENSOR
+        )
+
+        print(
+            f"Subscribe : {TOPIC_SENSOR}"
+        )
+        print()
+
+    else:
+
+        print(
+            f"MQTT gagal connect. RC = {rc}"
+        )
+
+
+# ============================================================
+# MQTT MESSAGE
+# ============================================================
+
+def on_message(client, userdata, msg):
+
+    global latest_data
+    global last_explanation_time
+
+    try:
+
+        data_masuk = json.loads(
+            msg.payload.decode()
+        )
+
+        # ====================================================
+        # Mapping data dari ESP32
+        # ====================================================
+
+        required_features = [
+            "arus",
+            "suhu_objek",
+            "kecepatan",
+            "getaran"
+        ]
+
+        for feature in required_features:
+
+            if feature not in data_masuk:
+
+                print(
+                    "Data tidak lengkap:",
+                    feature
+                )
+
+                return
+
+        data = {
+
+            "arus": float(
+                data_masuk["arus"]
+            ),
+
+            "suhu": float(
+                data_masuk["suhu_objek"]
+            ),
+
+            "rpm": float(
+                data_masuk["kecepatan"]
+            ),
+
+            "getaran": float(
+                data_masuk["getaran"]
+            )
+        }
+
+        latest_data = data
+
+        # ====================================================
+        # PREDIKSI AI
+        # ====================================================
+
+        status_ai, confidence = prediksi_model(
+            data
+        )
+
+        print()
+        print("==================================================")
+        print("                 DATA SENSOR")
+        print("==================================================")
+
+        print(
+            f"Arus       : "
+            f"{data['arus']:.2f} A"
+        )
+
+        print(
+            f"Suhu       : "
+            f"{data['suhu']:.2f} °C"
+        )
+
+        print(
+            f"RPM        : "
+            f"{data['rpm']:.2f}"
+        )
+
+        print(
+            f"Getaran    : "
+            f"{data['getaran']:.3f}"
+        )
+
+        print("--------------------------------------------------")
+
+        print(
+            f"PREDIKSI AI : {status_ai}"
+        )
+
+        print(
+            f"CONFIDENCE  : {confidence * 100:.2f}%"
+        )
+
+        print(
+            f"STATUS MOTOR: {stable_status}"
+        )
+
+        print(
+            f"PWM AKTIF   : {stable_pwm}"
+        )
+
+        print("--------------------------------------------------")
+
+        # ====================================================
+        # STABILIZER
+        # ====================================================
+
+        proses_stabilizer(
+            status_ai
+        )
+
+        # ====================================================
+        # TAMPILKAN STATUS TERBARU
+        # ====================================================
+
+        print()
+        print(
+            f"STATUS MOTOR SEKARANG : "
+            f"{stable_status}"
+        )
+
+        print(
+            f"PWM MOTOR SEKARANG    : "
+            f"{stable_pwm}"
+        )
+
+        # ====================================================
+        # EXPLAINABILITY TIMER
+        # ====================================================
+
+        sekarang = time.time()
+
+        if (
+            sekarang - last_explanation_time
+            >= EXPLANATION_INTERVAL
+        ):
+
+            last_explanation_time = sekarang
+
+            analisis_explainability(
+                data
+            )
+
+    except Exception as e:
+
+        print()
+        print("!!! ERROR MEMPROSES DATA !!!")
+        print(e)
+        print()
+
+
+# ============================================================
+# MQTT CLIENT
+# ============================================================
+
+client = mqtt.Client()
+
+client.on_connect = on_connect
+client.on_message = on_message
+
+
+# ============================================================
+# CONNECT MQTT
+# ============================================================
+
+print("Menghubungkan ke MQTT...")
+
+client.connect(
+    MQTT_BROKER,
+    MQTT_PORT,
+    60
+)
+
+
+# ============================================================
+# STATUS AWAL
+# ============================================================
+
+print()
+print("==================================================")
+print("              SISTEM SIAP")
+print("==================================================")
+print("AI       : Google Coral Edge TPU")
+print("Model    : model_mandor_quant_edgetpu.tflite")
+print("MQTT     :", MQTT_BROKER)
+print()
+print("Kontrol:")
+print("NORMAL   -> PWM 255")
+print("WARNING  -> PWM 130")
+print("KRITIS   -> PWM 0")
+print()
+print("Stabilizer NORMAL/WARNING : 3x")
+print("KRITIS                    : langsung")
+print("Explainability             : 10 detik")
+print("==================================================")
+print()
+
+
+# ============================================================
+# LOOP
+# ============================================================
+
+try:
+
+    client.loop_forever()
+
+except KeyboardInterrupt:
+
+    print()
+    print("Program dihentikan oleh user.")
+
+    try:
+
+        client.publish(
+            TOPIC_CONTROL,
+            json.dumps({
+                "status": "KRITIS",
+                "pwm": 0
+            })
+        )
+
+        print(
+            "Perintah STOP dikirim ke ESP32."
+        )
+
+    except Exception:
+        pass
+
+    client.disconnect()
+
+    print("MQTT disconnected.")

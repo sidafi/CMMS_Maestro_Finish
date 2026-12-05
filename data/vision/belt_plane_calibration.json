@@ -1,0 +1,55 @@
+{
+  "schema_version": 1,
+  "coordinate_space": "image_pixels_to_belt_plane_millimeters",
+  "image_size_px": [
+    1920,
+    1080
+  ],
+  "reference": {
+    "archive_entry": "WIN_20261012_20_23_28_Pro.jpg",
+    "product_id": "SKU-001",
+    "length_mm": 135.0,
+    "width_mm": 103.0,
+    "corners_px_clockwise_long_edge_first": [
+      [
+        1245.0,
+        307.5
+      ],
+      [
+        1275.0,
+        970.5
+      ],
+      [
+        784.5,
+        985.5
+      ],
+      [
+        748.5,
+        334.5
+      ]
+    ]
+  },
+  "image_to_plane_mm": [
+    [
+      0.011310483325335853,
+      0.20798722114923168,
+      -78.0376222434319
+    ],
+    [
+      -0.21095295069372147,
+      0.0095453823843313,
+      259.70121853050136
+    ],
+    [
+      3.597645856079568e-05,
+      -2.2574127945322422e-05,
+      1.0
+    ]
+  ],
+  "limitations": [
+    "This transform assumes a fixed camera and a flat belt plane.",
+    "It does not measure object height or correct lens distortion.",
+    "The reference dimensions are used to define the scale; the reference object cannot independently validate that scale.",
+    "Validate with other independently measured objects and the same camera resolution before using for quality decisions."
+  ]
+}

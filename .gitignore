@@ -1,0 +1,7 @@
+env/
+env_ai/
+env_coral/
+__pycache__/
+*.pyc
+dataset/*.zip
+archive/*.zip
